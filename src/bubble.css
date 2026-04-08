@@ -1,0 +1,37 @@
+@import url("/legacy/includes/waifu.css");
+
+html,
+body,
+#root {
+  background: transparent;
+  height: 100%;
+  margin: 0;
+  overflow: hidden;
+}
+
+.bubble-root {
+  align-items: center;
+  box-sizing: border-box;
+  display: flex;
+  height: 100%;
+  justify-content: center;
+  padding: 11px;
+  position: relative;
+  width: 100%;
+}
+
+.bubble-hitbox {
+  border: 0;
+  box-sizing: border-box;
+  cursor: pointer;
+  margin: 0;
+  padding: 0;
+  position: static;
+  width: 50px;
+  height: 50px;
+  flex: none;
+  background-position: center;
+  background-repeat: no-repeat;
+  background-size: cover;
+  -webkit-app-region: no-drag;
+}
