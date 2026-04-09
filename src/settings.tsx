@@ -1,10 +1,10 @@
+import { getVersion } from "@tauri-apps/api/app";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { confirm, open } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { useEffect, useMemo, useState, type CSSProperties } from "react";
 import ReactDOM from "react-dom/client";
-import packageInfo from "../package.json";
 import "./settings.css";
 import {
   DEFAULT_SETTINGS,
@@ -172,10 +172,12 @@ function InfoBrick(props: {
 function SettingsApp() {
   const [activeTab, setActiveTab] = useState<SettingsTab>("function");
   const [draft, setDraft] = useState<DeskPetSettings>(() => readSettings());
+  const [appVersion, setAppVersion] = useState<string | null>(null);
   const [, setStatusText] = useState("等待应用新的设置");
   const [updateText, setUpdateText] = useState("正在检查更新...");
   const [hasUpdate, setHasUpdate] = useState(false);
   const [isWindowMaximized, setIsWindowMaximized] = useState(false);
+  const packageInfo = { version: appVersion ?? "Loading..." };
 
   const chromeVersion = useMemo(() => {
     const result = navigator.userAgent.match(/Chrome\/([^\s]+)/);
@@ -342,6 +344,31 @@ function SettingsApp() {
   useEffect(() => {
     let cancelled = false;
 
+    void getVersion()
+      .then((version) => {
+        if (!cancelled) {
+          setAppVersion(version);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setAppVersion("Unknown");
+          setUpdateText("Failed to read current version");
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!appVersion || appVersion === "Unknown") {
+      return;
+    }
+
+    let cancelled = false;
+
     void fetch(RELEASE_API)
       .then(async (response) => {
         if (!response.ok) {
@@ -356,7 +383,7 @@ function SettingsApp() {
         }
 
         const latestTag = String(payload?.tag_name ?? "");
-        const currentTag = `v${packageInfo.version}`;
+        const currentTag = `v${appVersion}`;
         const matched = latestTag === currentTag;
 
         setHasUpdate(!matched);
@@ -373,7 +400,7 @@ function SettingsApp() {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [appVersion]);
 
   return (
     <div className="container" id="container">
