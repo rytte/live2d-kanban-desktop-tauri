@@ -589,7 +589,8 @@ function(t) {
 		}
 	}
 	function o(t) {
-		C = document.getElementById(t), C.addEventListener && (C.addEventListener("mousedown", g), C.addEventListener("mousemove", g), C.addEventListener("mouseup", g), C.addEventListener("mouseout", g), C.addEventListener("touchstart", y), C.addEventListener("touchend", y), C.addEventListener("touchmove", y))
+		var i = document.getElementById(t);
+		C && C.removeEventListener && (C.removeEventListener("mousedown", g), C.removeEventListener("mousemove", g), C.removeEventListener("mouseup", g), C.removeEventListener("mouseout", g), C.removeEventListener("touchstart", y), C.removeEventListener("touchend", y), C.removeEventListener("touchmove", y)), C = i, C.addEventListener && (C.addEventListener("mousedown", g), C.addEventListener("mousemove", g), C.addEventListener("mouseup", g), C.addEventListener("mouseout", g), C.addEventListener("touchstart", y), C.addEventListener("touchend", y), C.addEventListener("touchmove", y))
 	}
 	function n(t) {
 		var i = C.width,
@@ -613,6 +614,7 @@ function(t) {
 	}
 	function s() {
 		b || (b = !0, function t() {
+			if (!b) return void(deskpetAnimationFrameId = null);
 			_();
 			var i = window.requestAnimationFrame || window.mozRequestAnimationFrame || window.webkitRequestAnimationFrame || window.msRequestAnimationFrame;
 			if (window.Live2D.captureFrame) {
@@ -620,8 +622,22 @@ function(t) {
 				var e = document.createElement("a");
 				document.body.appendChild(e), e.setAttribute("type", "hidden"), e.href = C.toDataURL(), e.download = window.Live2D.captureName || "live2d.png", e.click()
 			}
-			i(t, C)
+			deskpetAnimationFrameId = i(t, C)
 		}())
+	}
+	function deskpetStopLegacyLive2d() {
+		var t = window.cancelAnimationFrame || window.mozCancelAnimationFrame || window.webkitCancelAnimationFrame || window.msCancelAnimationFrame;
+		if (b = !1, null != deskpetAnimationFrameId && t && t(deskpetAnimationFrameId), deskpetAnimationFrameId = null, C && C.removeEventListener && (C.removeEventListener("mousedown", g), C.removeEventListener("mousemove", g), C.removeEventListener("mouseup", g), C.removeEventListener("mouseout", g), C.removeEventListener("touchstart", y), C.removeEventListener("touchend", y), C.removeEventListener("touchmove", y)), N && "function" == typeof N.setPoint && N.setPoint(0, 0), R && "function" == typeof R.numModels && "function" == typeof R.releaseModel) for (var i = R.numModels() - 1; i >= 0; i--) try {
+			R.releaseModel(i, F)
+		} catch (t) {
+			console.warn("Legacy Live2D cleanup failed:", t)
+		}
+		try {
+			F && F.clear && F.clear(F.COLOR_BUFFER_BIT)
+		} catch (t) {
+			console.warn("Legacy Live2D canvas clear failed:", t)
+		}
+		R && (R.reloadFlg = !1, R.count = -1), C = null, F = null, N = null, B = null, U = null, G = null
 	}
 	function _() {
 		O.
@@ -822,6 +838,7 @@ function(t) {
 		R = (window.navigator.platform.toLowerCase(), new A.
 	default),
 		b = !1,
+		deskpetAnimationFrameId = null,
 		F = null,
 		C = null,
 		N = null,
@@ -832,7 +849,7 @@ function(t) {
 		k = 0,
 		V = 0,
 		X = .5;
-	window.loadlive2d = L
+	window.loadlive2d = L, window.__deskpetStopLegacyLive2d = deskpetStopLegacyLive2d
 }, function(t, i, e) {
 	"use strict";
 	(function(t) {

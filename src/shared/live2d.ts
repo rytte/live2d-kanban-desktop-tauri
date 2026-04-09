@@ -5,6 +5,9 @@ const loadedScripts = new Map<string, Promise<void>>();
 let activeModelLoadKey = "";
 let activeModelLoadPromise: Promise<void> | null = null;
 let lastLoadedModelKey = "";
+let lastLoadedRuntimeKind = "";
+
+type ModelRuntimeKind = "remote" | "local-v2" | "local-v3";
 
 function delay(ms: number) {
   return new Promise((resolve) => {
@@ -44,6 +47,26 @@ function resetV3ContainerOffset() {
   live2dContainer.style.transform = "";
 }
 
+function getModelRuntimeKind(settings: DeskPetSettings): ModelRuntimeKind {
+  if (!settings.localModelLoad || !settings.localModelSourcePath) {
+    return "remote";
+  }
+
+  if (settings.localModelSourcePath.toLowerCase().endsWith("model3.json")) {
+    return "local-v3";
+  }
+
+  return "local-v2";
+}
+
+function cleanupLegacyLive2dRuntime() {
+  window.__deskpetStopLegacyLive2d?.();
+}
+
+function cleanupCubismV3Runtime() {
+  window.__deskpetCleanupModelV3?.();
+}
+
 function getModelLoadKey(settings: DeskPetSettings) {
   if (settings.localModelLoad && settings.localModelPath) {
     return [
@@ -63,6 +86,24 @@ function getModelLoadKey(settings: DeskPetSettings) {
     settings.modelId,
     settings.modelTexturesId,
   ].join("|");
+}
+
+function reloadWindowForModelSwitch() {
+  window.location.reload();
+  return new Promise<void>(() => {
+    // The page is about to reload. Keep the current load request pending.
+  });
+}
+
+function shouldReloadForRuntimeSwitch(
+  runtimeKind: ModelRuntimeKind,
+  loadKey: string,
+) {
+  if (!lastLoadedModelKey || loadKey === lastLoadedModelKey) {
+    return false;
+  }
+
+  return runtimeKind === "local-v3" || lastLoadedRuntimeKind === "local-v3";
 }
 
 function loadScript(src: string) {
@@ -149,6 +190,8 @@ export function normalizeModelApi(apiUrl: string) {
 }
 
 async function loadRemoteModel(settings: DeskPetSettings) {
+  cleanupCubismV3Runtime();
+  cleanupLegacyLive2dRuntime();
   resetV3ContainerOffset();
   await ensureLive2dRuntime();
 
@@ -184,15 +227,23 @@ async function loadLocalModel(settings: DeskPetSettings) {
   localStorage.setItem("localModelSourcePath", settings.localModelSourcePath);
 
   if (settings.localModelSourcePath.toLowerCase().endsWith("model3.json")) {
+    cleanupLegacyLive2dRuntime();
+    cleanupCubismV3Runtime();
     await ensureCubismRuntime();
     if (!window.loadModelV3) {
       throw new Error("Live2D V3 local loader was not injected.");
     }
-    window.loadModelV3?.();
-    await delay(800);
+    const loadResult = window.loadModelV3();
+    if (loadResult && typeof loadResult.then === "function") {
+      await loadResult;
+    } else {
+      await delay(800);
+    }
     return;
   }
 
+  cleanupCubismV3Runtime();
+  cleanupLegacyLive2dRuntime();
   resetV3ContainerOffset();
   await ensureLive2dRuntime();
 
@@ -212,8 +263,14 @@ async function loadLocalModel(settings: DeskPetSettings) {
 
 export async function loadConfiguredModel(settings: DeskPetSettings) {
   const loadKey = getModelLoadKey(settings);
+  const runtimeKind = getModelRuntimeKind(settings);
 
   if (loadKey === lastLoadedModelKey) {
+    return;
+  }
+
+  if (shouldReloadForRuntimeSwitch(runtimeKind, loadKey)) {
+    await reloadWindowForModelSwitch();
     return;
   }
 
@@ -237,6 +294,7 @@ export async function loadConfiguredModel(settings: DeskPetSettings) {
   try {
     await nextPromise;
     lastLoadedModelKey = loadKey;
+    lastLoadedRuntimeKind = runtimeKind;
   } finally {
     if (activeModelLoadPromise === nextPromise) {
       activeModelLoadKey = "";

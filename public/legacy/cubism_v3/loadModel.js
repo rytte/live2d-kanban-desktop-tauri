@@ -11,6 +11,7 @@ var rawBaseModelPath = '';
 var rawSeparator = '/';
 var modelNames = [];
 var modelPath;
+var MotionEntries = [];
 var activeInteractionTarget = null;
 var activeMouseMoveHandler = null;
 var activeMouseLeaveHandler = null;
@@ -18,6 +19,8 @@ var activeModelClickHandler = null;
 var activeWindowBlurHandler = null;
 var activeWindowFocusHandler = null;
 var activeResizeHandler = null;
+var activeModelLoadRequestId = 0;
+var activeModelLoadRequest = null;
 //Application全局变量
 var app = null;
 //模型渲染的位置
@@ -190,6 +193,36 @@ function teardownInteractionBindings() {
     }
 }
 
+function cleanupModelV3Runtime() {
+    teardownInteractionBindings();
+    destroyCurrentApp();
+
+    if (AudioPlayer) {
+        try {
+            AudioPlayer.pause();
+            AudioPlayer.currentTime = 0;
+        } catch (error) {
+            console.warn("Live2D audio cleanup failed:", error);
+        }
+    }
+
+    if (activeModelLoadRequest && !activeModelLoadRequest.settled) {
+        activeModelLoadRequest.settled = true;
+        activeModelLoadRequest.reject(new Error("模型加载已中断。"));
+        activeModelLoadRequest = null;
+    }
+
+    MotionEntries = [];
+    idleIndex = null;
+    loginIndex = null;
+    homeIndex = null;
+    TouchBody = null;
+    TouchHead = null;
+    TouchSpecial = null;
+}
+
+window.__deskpetCleanupModelV3 = cleanupModelV3Runtime;
+
 function applyV3CanvasLayout() {
     var live2dCanvas = document.getElementById("live2d");
     var live2dContainer = document.getElementById("live2ds");
@@ -217,9 +250,96 @@ var startTime = null;
 //音频播放器，用于播放音频
 var AudioPlayer = new Audio();
 //存储模型动作原始json
-var MotionsJSON = null;
+function beginModelLoadRequest() {
+    if (activeModelLoadRequest && typeof activeModelLoadRequest.reject === "function") {
+        activeModelLoadRequest.reject(new Error("已取消之前的模型加载请求。"));
+    }
+
+    activeModelLoadRequestId += 1;
+
+    var request = {
+        id: activeModelLoadRequestId,
+        promise: null,
+        reject: null,
+        resolve: null,
+        settled: false,
+    };
+
+    request.promise = new Promise(function (resolve, reject) {
+        request.resolve = resolve;
+        request.reject = reject;
+    });
+
+    activeModelLoadRequest = request;
+    return request;
+}
+
+function settleModelLoadRequest(requestId, error) {
+    if (!activeModelLoadRequest || activeModelLoadRequest.id !== requestId || activeModelLoadRequest.settled) {
+        return;
+    }
+
+    activeModelLoadRequest.settled = true;
+
+    if (error) {
+        activeModelLoadRequest.reject(error);
+    } else {
+        activeModelLoadRequest.resolve();
+    }
+
+    activeModelLoadRequest = null;
+}
+
+function getMotionDefinition(index) {
+    if (index == null || index < 0 || index >= MotionEntries.length) {
+        return null;
+    }
+
+    return MotionEntries[index].definition || null;
+}
+
+function getPlayableMotionIndices(motions) {
+    var indices = [];
+
+    for (var i = 0; i < motions.length; i++) {
+        if (motions[i]) {
+            indices.push(i);
+        }
+    }
+
+    return indices;
+}
+
+function getRandomMotionIndex(motions) {
+    var playableMotionIndices = getPlayableMotionIndices(motions);
+
+    if (playableMotionIndices.length === 0) {
+        return null;
+    }
+
+    return playableMotionIndices[Math.floor(Math.random() * playableMotionIndices.length)];
+}
+
+function playMotionSoundByIndex(index) {
+    var motionDefinition = getMotionDefinition(index);
+
+    if (motionDefinition && motionDefinition.Sound) {
+        AudioPlayer.src = resolveModelResourcePath(motionDefinition.Sound);
+        AudioPlayer.play();
+    }
+}
+
+function playMotionByIndex(model, motions, index) {
+    if (index == null || !motions[index]) {
+        return false;
+    }
+
+    model.animator.getLayer("motion").play(motions[index]);
+    playMotionSoundByIndex(index);
+    return true;
+}
 //第一种方式初始化模型，通过model3.json的内容去导入
-function initModelConfig(modelJson){
+function initModelConfig(modelJson, requestId){
     PIXI.loader.reset();
     PIXI.utils.destroyTextureCache();
     idleIndex = null;
@@ -228,6 +348,7 @@ function initModelConfig(modelJson){
     TouchBody = null;
     TouchHead = null;
     TouchSpecial = null;
+    MotionEntries = [];
 
     var fileReferences = modelJson.FileReferences;
     var mocPath =  fileReferences.Moc;
@@ -236,44 +357,65 @@ function initModelConfig(modelJson){
     loadTextures(textures);
     var phyPath = fileReferences.Physics;
     loadPhyPath(phyPath);
-    var motionGroupIndex = 0;
     for (var key in fileReferences.Motions) {
-        loadMotions(fileReferences.Motions[key], motionGroupIndex);
-        motionGroupIndex++;
+        loadMotions(fileReferences.Motions[key]);
     }
     PIXI.loader
         .on("start", loadStartHandler)
         .on("progress", loadProgressHandler)
-        .on("error", loadErrorHandler)
+        .on("error", function (error, loader, resource) {
+            loadErrorHandler(error, loader, resource);
+            var resourcePath = resource && resource.url ? resource.url : "unknown";
+            settleModelLoadRequest(requestId, new Error("Live2D 资源加载失败：" + resourcePath));
+        })
         .on("complete", loadCompleteHandler)
         .load(function (loader, resources) {
-        var canvas = document.querySelector(tag_target);
-        var view = canvas.querySelector('canvas');
-        teardownInteractionBindings();
-        destroyCurrentApp();
-        app = new PIXI.Application(modelWidth, modelHight, {
-            transparent: true,
-            preserveDrawingBuffer: true,
-            view: view
-        });
-        window.__deskpetPixiApp = app;
-        var moc = Live2DCubismCore.Moc.fromArrayBuffer(resources['moc'].data);
-        var builder = new LIVE2DCUBISMPIXI.ModelBuilder();
-        builder.setMoc(moc);
-        builder.setTimeScale(1);
-        var textureIndex = 0;
-        for (var key in resources) {
-            if(key.indexOf('texture')!= -1){
-                builder.addTexture(textureIndex++ , resources[key].texture);
+        try {
+            var canvas = document.querySelector(tag_target);
+            var view = canvas.querySelector('canvas');
+            teardownInteractionBindings();
+            destroyCurrentApp();
+            app = new PIXI.Application(modelWidth, modelHight, {
+                transparent: true,
+                preserveDrawingBuffer: true,
+                view: view
+            });
+            window.__deskpetPixiApp = app;
+
+            if (!resources['moc'] || !resources['moc'].data) {
+                throw new Error("模型 moc3 文件加载失败。");
             }
+
+            var moc = Live2DCubismCore.Moc.fromArrayBuffer(resources['moc'].data);
+            var builder = new LIVE2DCUBISMPIXI.ModelBuilder();
+            builder.setMoc(moc);
+            builder.setTimeScale(1);
+            var textureIndex = 0;
+            for (var key in resources) {
+                if(key.indexOf('texture')!= -1){
+                    builder.addTexture(textureIndex++ , resources[key].texture);
+                }
+            }
+            if(resources['physics']){ builder.setPhysics3Json(resources['physics'].data); }
+            var model = builder.build();
+
+            if (!model) {
+                throw new Error("Live2D 模型构建失败。");
+            }
+
+            app.stage.addChild(model);
+            app.stage.addChild(model.masks);
+            var motions = setMotions(model,resources);
+            setMouseTrick(model,app,canvas,motions);
+            setOnResize(model,app);
+            settleModelLoadRequest(requestId);
+        } catch (error) {
+            settleModelLoadRequest(
+                requestId,
+                error instanceof Error ? error : new Error(String(error)),
+            );
+            throw error;
         }
-        if(resources['physics']){ builder.setPhysics3Json(resources['physics'].data); }
-        var model = builder.build();
-        app.stage.addChild(model);
-        app.stage.addChild(model.masks);
-        var motions = setMotions(model,resources);
-        setMouseTrick(model,app,canvas,motions);
-        setOnResize(model,app);
     });
 }
 //加载MOC文件
@@ -304,26 +446,34 @@ function loadPhyPath(phyPath){
     }
 }
 //加载动作文件
-function loadMotions(motions,TempCalc){
+function legacyLoadMotions(motions){
     //动作总数
-    var motionCount = 0 ;
     if(motions.length >0){
         for (var i = 0; i < motions.length; i++) {
-            PIXI.loader.add('motion'+ TempCalc + ( motionCount + 1) , resolveModelResourcePath(motions[i].File), { xhrType: PIXI.loaders.Resource.XHR_RESPONSE_TYPE.JSON });
-            if(motions[i].File.indexOf('idle')!= -1 || motions[i].File.indexOf('bound')!= -1){
-                idleIndex = motionCount;
-            }else if(motions[i].File.indexOf('login') != -1){
-                loginIndex = motionCount;
-            }else if(motions[i].File.indexOf('home') != -1){
-                homeIndex = motionCount;
-            }else if(motions[i].File.indexOf('body') != -1){
-                TouchBody = motionCount;
-            }else if(motions[i].File.indexOf('head') != -1){
-                TouchHead = motionCount;
-            }else if(motions[i].File.indexOf('special') != -1){
-                TouchSpecial = motionCount;
+            var motionIndex = MotionEntries.length;
+            var motionFile = String(motions[i].File || '');
+            var motionFileLower = motionFile.toLowerCase();
+            var resourceKey = 'motion' + motionIndex;
+
+            PIXI.loader.add(resourceKey, resolveModelResourcePath(motionFile), { xhrType: PIXI.loaders.Resource.XHR_RESPONSE_TYPE.JSON });
+            if(motionFileLower.indexOf('idle')!= -1 || motionFileLower.indexOf('bound')!= -1){
+                idleIndex = motionIndex;
+            }else if(motionFileLower.indexOf('login') != -1){
+                loginIndex = motionIndex;
+            }else if(motionFileLower.indexOf('home') != -1){
+                homeIndex = motionIndex;
+            }else if(motionFileLower.indexOf('body') != -1){
+                TouchBody = motionIndex;
+            }else if(motionFileLower.indexOf('head') != -1){
+                TouchHead = motionIndex;
+            }else if(motionFileLower.indexOf('special') != -1){
+                TouchSpecial = motionIndex;
             }
-            motionCount ++ ;
+
+            MotionEntries.push({
+                definition: motions[i],
+                resourceKey: resourceKey,
+            });
         }
         MotionsJSON = motions; //将原始json数据存储
     }else{
@@ -336,10 +486,9 @@ function initModels(data){
     //清除loader内的内容，并清除缓存中的内容
     PIXI.loader.reset();
     PIXI.utils.destroyTextureCache();
-    let TempCalc = 0;
+    MotionEntries = [];
     for (var key in data.FileReferences.Motions) {
-        loadMotions(data.FileReferences.Motions[key],TempCalc);
-        TempCalc++;
+        loadMotions(data.FileReferences.Motions[key]);
     }
     //调用此方法直接加载，并传入设置模型的回调方法
     new LIVE2DCUBISMPIXI.ModelBuilder().buildFromModel3Json(
@@ -372,12 +521,17 @@ function setModel(model){
     setOnResize(model,app);
 }
 //设置模型动作
-function setMotions(model,resources){
+function legacySetMotions(model,resources){
     //动作数组，存放格式化好的动作数据
     var motions = [];
-    for (var key in resources) {
-        if(key.indexOf('motion') != -1){
-            motions.push(LIVE2DCUBISMFRAMEWORK.Animation.fromMotion3Json(resources[key].data)); 
+    for (var i = 0; i < MotionEntries.length; i++) {
+        var resource = resources[MotionEntries[i].resourceKey];
+
+        if (resource && resource.data) {
+            motions.push(LIVE2DCUBISMFRAMEWORK.Animation.fromMotion3Json(resource.data));
+        } else {
+            console.warn("Motion resource missing:", MotionEntries[i].resourceKey, MotionEntries[i].definition);
+            motions.push(null);
         }
     }
     var timeOut;
@@ -409,7 +563,7 @@ function setMotions(model,resources){
 }
 //设置鼠标追击
 //计算坐标时将modelWidth/Height除以4,消除2x缩放高清晰度的影响
-function setMouseTrick(model,app,canvas,motions){
+function legacySetMouseTrick(model,app,canvas,motions){
     var relative_x = 0, relative_y = 0; //记录鼠标相对坐标
     var interactionTarget = canvas.querySelector('canvas') || canvas;
     var rect = interactionTarget.getBoundingClientRect();
@@ -543,7 +697,7 @@ function loadCompleteHandler(){
     PIXI.loader.off("complete", loadCompleteHandler);//监听事件在加载完毕后取消
 }
 //简单发送AJAX异步请求读取json文件
-function loadModelV3(){
+function legacyLoadModelV3(){
     refreshModelPathState();
     refreshModelPresentationState();
     applyV3CanvasLayout();
@@ -570,4 +724,251 @@ function loadModelV3(){
             }
         }
     };
+}
+
+function loadMotions(motions){
+    if(motions.length > 0){
+        for (var i = 0; i < motions.length; i++) {
+            var motionIndex = MotionEntries.length;
+            var motionFile = String(motions[i].File || '');
+            var motionFileLower = motionFile.toLowerCase();
+            var resourceKey = 'motion' + motionIndex;
+
+            PIXI.loader.add(resourceKey, resolveModelResourcePath(motionFile), {
+                xhrType: PIXI.loaders.Resource.XHR_RESPONSE_TYPE.JSON,
+            });
+
+            if(motionFileLower.indexOf('idle') != -1 || motionFileLower.indexOf('bound') != -1){
+                idleIndex = motionIndex;
+            }else if(motionFileLower.indexOf('login') != -1){
+                loginIndex = motionIndex;
+            }else if(motionFileLower.indexOf('home') != -1){
+                homeIndex = motionIndex;
+            }else if(motionFileLower.indexOf('body') != -1){
+                TouchBody = motionIndex;
+            }else if(motionFileLower.indexOf('head') != -1){
+                TouchHead = motionIndex;
+            }else if(motionFileLower.indexOf('special') != -1){
+                TouchSpecial = motionIndex;
+            }
+
+            MotionEntries.push({
+                definition: motions[i],
+                resourceKey: resourceKey,
+            });
+        }
+    }else{
+        console.error('Not find motions');
+    }
+}
+
+function setMotions(model,resources){
+    var motions = [];
+
+    for (var i = 0; i < MotionEntries.length; i++) {
+        var motionEntry = MotionEntries[i];
+        var resource = resources[motionEntry.resourceKey];
+
+        if (resource && resource.data) {
+            motions.push(LIVE2DCUBISMFRAMEWORK.Animation.fromMotion3Json(resource.data));
+        } else {
+            console.warn("Motion resource missing:", motionEntry.resourceKey, motionEntry.definition);
+            motions.push(null);
+        }
+    }
+
+    var timeOut;
+
+    if(motions.length > 0){
+        window.clearTimeout(timeOut);
+        model.animator.addLayer("motion", LIVE2DCUBISMFRAMEWORK.BuiltinAnimationBlenders.OVERRIDE, 1.0);
+
+        if(null != loginIndex && null != idleIndex && motions[loginIndex] && motions[idleIndex]){
+            playMotionByIndex(model, motions, loginIndex);
+            timeOut = setTimeout(function(){
+                playMotionByIndex(model, motions, idleIndex);
+            }, motions[loginIndex].duration * 1000 );
+        }else if(null == loginIndex && null != idleIndex && motions[idleIndex]) {
+            var randomMotionIndex = getRandomMotionIndex(motions);
+
+            if (randomMotionIndex != null && playMotionByIndex(model, motions, randomMotionIndex)) {
+                timeOut = setTimeout(function(){
+                    playMotionByIndex(model, motions, idleIndex);
+                }, motions[randomMotionIndex].duration * 1000 );
+            } else {
+                playMotionByIndex(model, motions, idleIndex);
+            }
+        }else{
+            var firstMotionIndex = getRandomMotionIndex(motions);
+
+            if (firstMotionIndex != null) {
+                playMotionByIndex(model, motions, firstMotionIndex);
+            }
+        }
+    }
+
+    return motions;
+}
+
+function setMouseTrick(model,app,canvas,motions){
+    var relative_x = 0, relative_y = 0;
+    var interactionTarget = canvas.querySelector('canvas') || canvas;
+    var rect = interactionTarget.getBoundingClientRect();
+    var center_x = modelWidth/4 + rect.left, center_y = modelHight/4 + rect.top;
+    var mouse_x = center_x, mouse_y = center_y;
+    var angle_x = model.parameters.ids.indexOf("ParamAngleX");
+    if(angle_x < 0){ angle_x = model.parameters.ids.indexOf("PARAM_ANGLE_X"); }
+    var angle_y = model.parameters.ids.indexOf("ParamAngleY");
+    if(angle_y < 0){ angle_y = model.parameters.ids.indexOf("PARAM_ANGLE_Y"); }
+    var eye_x = model.parameters.ids.indexOf("ParamEyeBallX");
+    if(eye_x < 0){ eye_x = model.parameters.ids.indexOf("PARAM_EYE_BALL_X"); }
+    var eye_y = model.parameters.ids.indexOf("ParamEyeBallY");
+    if(eye_y < 0){ eye_y = model.parameters.ids.indexOf("PARAM_EYE_BALL_Y"); }
+
+    app.ticker.add(function (deltaTime) {
+        rect = interactionTarget.getBoundingClientRect();
+        center_x = modelWidth/4 + rect.left, center_y = modelHight/4 + rect.top;
+        var x = mouse_x - center_x;
+        var y = mouse_y - center_y;
+        relative_x = x, relative_y = y;
+        model.parameters.values[angle_x] = x * 0.1;
+        model.parameters.values[angle_y] = -y * 0.1;
+        model.parameters.values[eye_x] = x * 0.005;
+        model.parameters.values[eye_y] = -y * 0.005;
+        model.update(deltaTime);
+        model.masks.update(app.renderer);
+    });
+
+    var mouseMove;
+    activeInteractionTarget = interactionTarget;
+    activeMouseMoveHandler = function(e){
+        window.clearTimeout(mouseMove);
+        mouse_x = e.clientX;
+        mouse_y = e.clientY;
+        if(localStorage.getItem('enableAutoalign') == 'false'){;}
+        else{mouseMove =  window.setTimeout(function(){mouse_x = center_x , mouse_y = center_y} , 5000);}
+    };
+    activeInteractionTarget.addEventListener("mousemove", activeMouseMoveHandler);
+
+    activeMouseLeaveHandler = function(){
+        window.clearTimeout(mouseMove);
+        mouse_x = center_x;
+        mouse_y = center_y;
+    };
+    activeInteractionTarget.addEventListener("mouseleave", activeMouseLeaveHandler);
+
+    var timeOut;
+    activeModelClickHandler = function(e){
+        window.clearTimeout(timeOut);
+        if(motions.length == 0){ return; }
+        mouse_x = e.clientX;
+        mouse_y = e.clientY;
+        relative_x = mouse_x - center_x;
+        relative_y = mouse_y - center_y;
+
+        var rand = getRandomMotionIndex(motions);
+        if (rand == null) { return; }
+
+        model.animator.getLayer("motion").stop();
+
+        if(TouchSpecial != null && rand == TouchSpecial && TouchBody != null){rand=TouchBody;}
+        else if (TouchSpecial != null && rand == TouchSpecial && TouchBody == null) {rand=0;}
+
+        if(TouchHead != null && rand == TouchHead && TouchBody != null){rand=TouchBody;}
+        else if (TouchHead != null && rand == TouchHead && TouchBody == null) {rand=0;}
+
+        if(relative_y < -65 && TouchHead != null){rand = TouchHead;}
+        else if(relative_y < 30 && relative_y >-30 && relative_x > -45 && relative_x < 45 && TouchSpecial != null){rand = TouchSpecial;}
+
+        if (!playMotionByIndex(model, motions, rand)) {
+            return;
+        }
+
+        if(null != idleIndex && motions[idleIndex]){
+            timeOut = setTimeout(function(){
+                playMotionByIndex(model, motions, idleIndex);
+            }, motions[rand].duration * 1000 );
+        }
+    };
+    activeInteractionTarget.addEventListener("click", activeModelClickHandler);
+
+    var onfocusTime;
+    sessionStorage.setItem('Onblur', '0');
+    activeWindowBlurHandler = function(){
+        if('0' == sessionStorage.getItem('Onblur')){
+            onfocusTime = setTimeout(function(){sessionStorage.setItem('Onblur','1');},30000);
+        }
+    };
+    window.addEventListener("blur", activeWindowBlurHandler);
+
+    activeWindowFocusHandler = function(){
+        window.clearTimeout(onfocusTime);
+        if(motions.length > 0){
+            if('1' == sessionStorage.getItem('Onblur')){
+                model.animator.getLayer("motion").stop();
+                if(null != homeIndex && null != idleIndex && motions[homeIndex] && motions[idleIndex]){
+                    playMotionByIndex(model, motions, homeIndex);
+                    onfocusTime = setTimeout(function(){
+                        playMotionByIndex(model, motions, idleIndex);
+                        sessionStorage.setItem('Onblur', '0');
+                    }, motions[homeIndex].duration * 1000 );
+                }else{
+                    var fallbackMotionIndex = getRandomMotionIndex(motions);
+                    if (fallbackMotionIndex != null) {
+                        playMotionByIndex(model, motions, fallbackMotionIndex);
+                    }
+                }
+            }
+        }
+    };
+    window.addEventListener("focus", activeWindowFocusHandler);
+}
+
+function loadModelV3(){
+    var request = beginModelLoadRequest();
+
+    refreshModelPathState();
+    refreshModelPresentationState();
+    applyV3CanvasLayout();
+
+    var modelName = modelNames[Math.floor(Math.random() * modelNames.length )];
+    modelPath = resolveCurrentModelUrl() || (baseModelPath + "/" + modelName + ".model3.json");
+
+    var ajax = null;
+    if(window.XMLHttpRequest){ajax = new XMLHttpRequest();}else if(window.ActiveObject){
+        ajax = new ActiveXObject("Microsoft.XMLHTTP");
+    }else{
+        var initError = new Error('loadModelJsonError');
+        settleModelLoadRequest(request.id, initError);
+        throw initError;
+    }
+
+    ajax.open('GET', modelPath, true);
+    ajax.onerror = function(){
+        settleModelLoadRequest(request.id, new Error('Response error,Path:' + modelPath));
+    };
+    ajax.send();
+    ajax.onreadystatechange = function(){
+        if(ajax.readyState == 4){
+            if(ajax.status == 200 || (ajax.status == 0 && ajax.responseText)){
+                try {
+                    var data = JSON.parse(ajax.responseText);
+                    initModelConfig(data, request.id);
+                } catch (error) {
+                    settleModelLoadRequest(
+                        request.id,
+                        error instanceof Error ? error : new Error(String(error)),
+                    );
+                }
+            }else{
+                console.error('Response error,Code:' + ajax.status + ',Path:' + modelPath);
+                settleModelLoadRequest(
+                    request.id,
+                    new Error('Response error,Code:' + ajax.status + ',Path:' + modelPath),
+                );
+            }
+        }
+    };
+
+    return request.promise;
 }
