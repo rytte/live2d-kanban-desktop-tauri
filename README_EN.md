@@ -9,6 +9,7 @@
 <img src="https://img.shields.io/badge/License-GPL v3.0-purple.svg?style=flat-square">
 </p>
 Language/语言:
+
 [中文](https://github.com/rytte/live2d-kanban-desktop-tauri/blob/main/README.md) | [English](https://github.com/rytte/live2d-kanban-desktop-tauri/blob/main/README_EN.md)
 
 ---
